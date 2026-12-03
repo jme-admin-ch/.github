@@ -58,17 +58,94 @@ jobs:
         if: inputs.node-version != ''
         with:
           node-version: ${{ inputs.node-version }}
-      - name: Cache Maven repository
-        uses: actions/cache@v4
+      # Maven Central throttles the runners (HTTP 429, or 404 for files that exist) when a
+      # build downloads all of its dependencies. Each repo therefore keeps one Maven cache
+      # that every run takes over and extends.
+      # A cache keyed on the hash of the poms does not work well here: almost every commit
+      # changes the key, so the caches pile up (several GB each) and exceed the cache storage
+      # limit of the repo, and GitHub evicts them.
+      # The month in the key makes the cache start from scratch once a month, so that
+      # dependency versions the repo no longer uses drop out of it.
+      - name: Compute Maven cache key prefix
+        id: m2-key
+        run: echo "prefix=maven-${{ runner.os }}-jdk-${{ inputs.java-version }}-$(date -u +%Y-%m)-" >> "$GITHUB_OUTPUT"
+      # The key has no hash on purpose: the cache is taken over from the newest one
+      # (restore-keys) and saved under a new key, as a cache cannot be updated. Older ones are
+      # left to the eviction of GitHub. If the cache ever causes problems, delete all caches of
+      # the repo: the next run builds a new one.
+      - name: Restore Maven repository
+        id: m2-cache
+        uses: actions/cache/restore@v4
         with:
           path: ~/.m2/repository
-          key: maven-${{ runner.os }}-jdk-${{ inputs.java-version }}-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            maven-${{ runner.os }}-jdk-${{ inputs.java-version }}-
+          key: ${{ steps.m2-key.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.m2-key.outputs.prefix }}
+      # The wrapper downloads the Maven distribution from Maven Central on every run unless
+      # it is cached. Keyed on the wrapper itself and not only on maven-wrapper.properties:
+      # where a wrapper stores the distribution below dists depends on its kind and version.
+      - name: Restore Maven wrapper distribution
+        id: mvnw-cache
+        if: hashFiles('mvnw') != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.m2/wrapper/dists
+          key: mvnw-${{ runner.os }}-${{ hashFiles('mvnw', '.mvn/wrapper/*') }}
+      # Reference point for "Count Maven downloads".
+      - name: Mark the restored state of the local Maven repository
+        run: touch "$RUNNER_TEMP/m2-restored"
       - name: Copy Maven settings for sub-process builds
         run: cp "$HOME/.m2/settings.xml" settings.xml 2>/dev/null || echo '<settings/>' > settings.xml
       - name: Build with Maven
         run: env -u CI ./mvnw ${{ inputs.maven-args }}
+
+      # The steps below also run when the build failed: a repo whose build fails would
+      # otherwise never get a cache and download everything again on every run.
+
+      # The build installs the SNAPSHOT modules of the repo. They stay out of the cache, so
+      # that a later build can never pick up a stale one instead of building it.
+      - name: Remove snapshots from the local Maven repository
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -d ~/.m2/repository ]; then
+            find ~/.m2/repository -type d -name '*-SNAPSHOT' -prune -exec rm -rf {} +
+          fi
+      # Artifacts that were not in the restored cache and had to be downloaded. Compares the
+      # inode change time, as Maven may set the modification time of a download to the one
+      # on the server.
+      - name: Count Maven downloads
+        id: m2-downloads
+        if: ${{ !cancelled() }}
+        run: |
+          files=0
+          if [ -d ~/.m2/repository ]; then
+            files=$(find ~/.m2/repository -type f \( -name '*.jar' -o -name '*.pom' \) \
+              -cnewer "$RUNNER_TEMP/m2-restored" | wc -l)
+          fi
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "Downloaded $files artifacts that were not in the Maven repository cache"
+      # Only save when the run added something: the restored cache already holds the rest,
+      # and an unchanged copy would only take up cache storage.
+      - name: Save Maven repository
+        if: ${{ !cancelled() && steps.m2-downloads.outputs.files != '0' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/repository
+          key: ${{ steps.m2-cache.outputs.cache-primary-key }}
+      # A cache is never updated once it exists, so only save a complete distribution: an
+      # incomplete one would make every later run download it.
+      - name: Check Maven wrapper distribution
+        id: mvnw-dist
+        if: ${{ !cancelled() && steps.mvnw-cache.outcome == 'success' && steps.mvnw-cache.outputs.cache-hit != 'true' }}
+        run: |
+          if [ -n "$(find ~/.m2/wrapper/dists -path '*/bin/mvn' -print -quit 2>/dev/null)" ]; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Save Maven wrapper distribution
+        if: ${{ !cancelled() && steps.mvnw-dist.outputs.complete == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.m2/wrapper/dists
+          key: ${{ steps.mvnw-cache.outputs.cache-primary-key }}
 
   notify-build-result:
     needs: build
